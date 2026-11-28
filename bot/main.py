@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
+import time
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -17,9 +19,13 @@ from . import config, db
 from .handlers import setup_router
 from .scheduler import create_scheduler
 
+log = logging.getLogger("main")
+
 
 def setup_logging() -> None:
     config.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if any(isinstance(h, logging.FileHandler) for h in logging.getLogger().handlers):
+        return  # уже настроено (вызывают и вспомогательные скрипты)
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -33,9 +39,22 @@ def setup_logging() -> None:
     root.addHandler(stream_handler)
 
 
+def heartbeat() -> None:
+    """Отметка «бот жив» — её проверяет супервизор (scripts/health_tick.ps1).
+
+    Если процесс есть, а отметка не обновляется — завис event loop, и такое
+    состояние само не проходит: бота нужно перезапустить снаружи."""
+    try:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        config.HEARTBEAT_PATH.write_text(str(time.time()), encoding="ascii")
+    except Exception:  # noqa: BLE001 — отметка не должна ронять бот
+        log.exception("не смог записать heartbeat")
+
+
 async def main() -> None:
     setup_logging()
-    log = logging.getLogger("main")
+    heartbeat()
+    log.info("=== Запуск бота (pid %s) ===", os.getpid())
     config.settings = config.load_settings()
     settings = config.settings
 
@@ -65,9 +84,11 @@ async def main() -> None:
     dp.include_router(setup_router())
 
     scheduler = create_scheduler(bot)
-    # janitor каждые 15 мин: подчистить осиротевшие Chrome бота
-    from .runner import janitor_tick
+    # страховка каждые 15 мин: убрать Chrome бота, осиротевший после сбоя
+    from .runner import close_parsers, janitor_tick
     scheduler.add_job(janitor_tick, "interval", minutes=15, id="janitor",
+                      max_instances=1, coalesce=True)
+    scheduler.add_job(heartbeat, "interval", seconds=60, id="heartbeat",
                       max_instances=1, coalesce=True)
     await janitor_tick()  # и сразу почистить наследие прошлого сеанса
     scheduler.start()
@@ -76,14 +97,29 @@ async def main() -> None:
     try:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
+        log.info("Остановка бота: гашу планировщик и Chrome")
         scheduler.shutdown(wait=False)
-        from .runner import close_parsers
-        await close_parsers()
-        await bot.session.close()
+        try:
+            # закрытие ограничено по времени изнутри; потолок сверху — чтобы
+            # остановка не зависла (при закрытии окна консоли процесс умирал
+            # только через 5 с принудительно, с кодом 0xC000013A)
+            await asyncio.wait_for(close_parsers(), timeout=120)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось аккуратно закрыть Chrome при остановке")
+        try:
+            await asyncio.wait_for(bot.session.close(), timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        log.info("=== Бот остановлен ===")
 
 
 if __name__ == "__main__":
+    exit_code = 0
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
         pass
+    except Exception:  # noqa: BLE001 — непойманная ошибка должна попасть в лог-файл
+        logging.getLogger("main").exception("Критическая ошибка — бот завершается")
+        exit_code = 1
+    sys.exit(exit_code)

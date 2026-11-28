@@ -23,7 +23,7 @@ async def main() -> None:
         print("status:", status, "| is_out:", db.is_out(product.id))
     finally:
         await bot.session.close()
-        await runner.get_parser().close()
+        await runner.close_parsers()
 
 
 if __name__ == "__main__":

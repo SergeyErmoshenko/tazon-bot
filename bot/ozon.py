@@ -16,16 +16,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import shutil
 import re
-import subprocess
-import sys
 import time
-import urllib.request
-from pathlib import Path
 from dataclasses import dataclass
 
 from . import config
+from .browser import BrowserSession
 
 log = logging.getLogger(__name__)
 
@@ -342,234 +338,61 @@ class FetchResult:
         return not self.blocked and not self.error and (self.price is not None or self.card_price is not None)
 
 
-def _cdp_alive(port: int) -> bool:
-    try:
-        urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2)
-        return True
-    except Exception:
-        return False
-
-
-class OzonParser:
-    """Chrome запускается субпроцессом и живёт между прогонами; Playwright — сбоку.
-
-    Для ЗЯ отдельные порт и профиль (config.GA_*): её антибот «спаливает»
-    общий профиль, свежий посетитель челлендж проходит.
-    """
-
-    def __init__(self, cdp_port: int | None = None, profile_dir: Path | None = None,
-                 max_concurrency: int = 3) -> None:
-        self._port = cdp_port or config.CDP_PORT
-        self._profile_dir = profile_dir or config.BROWSER_PROFILE_DIR
-        self._playwright = None
-        self._browser = None
-        self._context = None
-        self._proc: subprocess.Popen | None = None
-        self._start_lock = asyncio.Lock()          # Chrome поднимает один
-        self._restart_lock = asyncio.Lock()        # перезапуск — один за раз
-        self._sem = asyncio.Semaphore(max_concurrency)  # N параллельных вкладок
-
-    async def start(self) -> None:
-        if self._context is not None:
-            return
-        async with self._start_lock:
-            if self._context is not None:
-                return
-            await self._start()
-
-    async def _start(self) -> None:
-        from playwright.async_api import async_playwright
-
-        self._profile_dir.mkdir(parents=True, exist_ok=True)
-        port = self._port
-
-        if not _cdp_alive(port):
-            log.info("Запускаю Chrome: %s (profile=%s, port=%d)",
-                     config.CHROME_PATH, self._profile_dir, port)
-            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            self._proc = subprocess.Popen(
-                [
-                    config.CHROME_PATH,
-                    f"--remote-debugging-port={port}",
-                    f"--user-data-dir={self._profile_dir}",
-                    # --start-minimized в новых Chrome ненадёжен: окно уводим
-                    # за пределы экрана, чтобы оно никогда не висело видимым
-                    "--start-minimized",
-                    "--window-position=-32000,-32000",
-                    # КРИТИЧНО для off-screen окна: иначе Chrome считает окно
-                    # невидимым (occlusion), ЗАМОРАЖИВАЕТ рендеринг вкладок →
-                    # страницы «висят», цены не рендерятся, Chrome «not
-                    # responding»
-                    "--disable-features=CalculateNativeWinOcclusion",
-                    "--disable-gpu",
-                    # глушим всплывашку «Restore pages?» после жёстких убийств
-                    "--hide-crash-restore-bubble",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    # фоновый жор режем: без фоновой сети/синхронизации/обновлений
-                    "--disable-background-networking",
-                    "--disable-component-update",
-                    "--disable-sync",
-                    "--mute-audio",
-                    "about:blank",
-                ],
-                creationflags=creationflags,
-            )
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if _cdp_alive(port):
-                    break
-                if self._proc.poll() is not None:
-                    raise RuntimeError(f"Chrome умер при старте, код {self._proc.returncode}")
-                await asyncio.sleep(0.5)
-            else:
-                raise RuntimeError("CDP-порт Chrome не поднялся за 30 с")
-
-        self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
-        self._context = self._browser.contexts[0] if self._browser.contexts else await self._browser.new_context()
-        # ВАЖНО: НЕ регистрировать context.route() — при connect_over_cdp
-        # перехват запросов подвешивает часть загрузок (SPA магазина тогда
-        # не дорисовывает цены). Блокировка картинок отключена в пользу
-        # надёжности чтения цен.
-        log.info("Подключён к Chrome по CDP (порт %d)", port)
-
-    async def close(self) -> None:
-        # 1) ГРАЦИОЗНОЕ закрытие: Browser.close по CDP — Chrome выходит сам,
-        #    без диалогов «unknown software exception 0xe0000008», которые
-        #    выдают дочерние процессы при taskkill /F посреди работы
-        if self._browser is not None:
-            try:
-                session = await self._browser.new_browser_cdp_session()
-                await session.send("Browser.close")
-            except Exception:  # noqa: BLE001 — соединение могло уже умереть
-                pass
-        for obj in (self._browser, self._playwright):
-            if obj is not None:
-                try:
-                    await obj.close()
-                except Exception:  # noqa: BLE001
-                    pass
-        self._browser = None
-        self._context = None
-        self._playwright = None
-        # 2) запасной путь: не closed за 4 с — глушим дерево принудительно
-        if self._proc is not None:
-            try:
-                for _ in range(8):
-                    if self._proc.poll() is not None:
-                        break
-                    await asyncio.sleep(0.5)
-                if self._proc.poll() is None:
-                    if sys.platform == "win32":
-                        # terminate() убивает только главный процесс; Chrome-дети
-                        # (renderer/GPU) могут осиротеть — глушим всё дерево
-                        subprocess.run(
-                            ["taskkill", "/F", "/T", "/PID", str(self._proc.pid)],
-                            capture_output=True, check=False,
-                        )
-                    else:
-                        self._proc.terminate()
-            except Exception:  # noqa: BLE001
-                pass
-            self._proc = None
-
-    async def _restart(self) -> None:
-        """Восстановление после сбоя вкладки/подключения.
-
-        Chrome бывает не только мёртвым, но и ЗОМБИ: порт отвечает, websocket
-        подключается, а команды выполняться перестают (память/состояние).
-        Поэтому проверяем не «жив ли порт», а ЗДОРОВЬЕ: пробуем реальную CDP
-        команду с коротким таймаутом. Зомби или мёртв — полный перезапуск
-        (сначала грациозно, потом taskkill).
-        """
-        async with self._restart_lock:
-            healthy = False
-            if _cdp_alive(self._port) and self._browser is not None:
-                try:
-                    session = await asyncio.wait_for(
-                        self._browser.new_browser_cdp_session(), timeout=5
-                    )
-                    await asyncio.wait_for(session.send("Browser.getVersion"), timeout=5)
-                    healthy = True
-                except Exception:  # noqa: BLE001 — зомби: подключается, но не работает
-                    healthy = False
-
-            if healthy:
-                # Chrome жив и здоров — гасим только playwright-подключение
-                # (stop() завершает драйвер-процесс node; без этого драйверы
-                # осирают и копятся). Chrome продолжает работать.
-                log.info("CDP жив — пересоздаю подключение без перезапуска Chrome")
-                if self._playwright is not None:
-                    try:
-                        await self._playwright.stop()
-                    except Exception:  # noqa: BLE001
-                        pass
-                self._browser = None
-                self._context = None
-                self._playwright = None
-                await self.start()
-                return
-            log.warning("Chrome зомби/мёртв — полный перезапуск")
-            await self.close()
-            await self.start()
+class OzonParser(BrowserSession):
+    """Чтение цен из Chrome. Жизненный цикл браузера — в bot/browser.py
+    (один объект = один Chrome; все ожидания ограничены по времени)."""
 
     async def fetch_prices(self, url: str) -> FetchResult:
         """Открыть карточку и снять цены. До MAX_RETRIES попыток.
 
-        Диспетчер по магазину: ozon.ru -> Ozon-виджеты,
-        goldapple.ru -> GA-разметка (_ga-price)."""
-        if "goldapple.ru" in url.lower():
-            fetch = self._fetch_goldapple
-        elif "wildberries.ru" in url.lower() or "//wb.ru" in url.lower():
-            fetch = self._fetch_wildberries
-        elif "market.yandex.ru" in url.lower():
-            fetch = self._fetch_yandex
-        else:
-            fetch = self._fetch_ozon
+        Диспетчер по магазину: ozon.ru / wildberries.ru / market.yandex.ru /
+        goldapple.ru. Перед каждой попыткой Chrome проверяется на здоровье:
+        зомби (порт жив, команды не выполняются) перезапускается, а не
+        удерживает прогон 30-секундными таймаутами."""
+        fetch = self._fetcher_for(url)
         last: FetchResult | None = None
         for attempt in range(1, config.MAX_RETRIES + 1):
-            # слот параллельности держим только на открытие страницы и чтение;
-            # кулдаун между попытками — вне слота, чтобы не блокировать другие
-            # товары (иначе «все вкладки закрыты, а прогон стоит»)
-            async with self._sem:
-                try:
-                    last = await fetch(url)
-                except Exception as exc:  # браузер умер / таймаут навигации
-                    log.warning("Попытка %d: ошибка %s: %r", attempt, url, exc)
-                    last = FetchResult(url=url, error=f"{type(exc).__name__}: {exc}")
-                    try:
-                        await self._restart()
-                    except Exception as restart_exc:  # браузер вообще не поднимается
-                        log.error("Chrome не перезапускается: %r", restart_exc)
-                        return FetchResult(url=url, error=f"chrome not starting: {restart_exc}")
+            try:
+                await self.ensure_ready()
+            except Exception as exc:  # noqa: BLE001 — Chrome не поднялся
+                log.error("Chrome не запускается (порт %d): %r", self.port, exc)
+                return FetchResult(url=url, error=f"chrome not starting: {exc}")
+
+            try:
+                last = await fetch(url)
+            except asyncio.CancelledError:
+                self.mark_broken()  # нас отменили по таймауту: состояние вкладки неизвестно
+                raise
+            except Exception as exc:  # noqa: BLE001 — вкладка или браузер умерли
+                log.warning("Попытка %d: ошибка %s: %r", attempt, url, exc)
+                self.mark_broken()
+                last = FetchResult(url=url, error=f"{type(exc).__name__}: {exc}")
+
             if last is not None and (last.ok or last.out_of_stock):
                 return last  # out_of_stock не ретраим — редирект детерминирован
             if attempt < config.MAX_RETRIES:
                 await asyncio.sleep(random.uniform(*config.RETRY_DELAY))
         return last or FetchResult(url=url, error="no attempts")
 
-    async def _new_page(self):
-        await self.start()
-        assert self._context is not None
-        page = await self._context.new_page()
-        page.set_default_timeout(config.PRICE_TIMEOUT_MS)
-        return page
+    def _fetcher_for(self, url: str):
+        low = url.lower()
+        if "goldapple.ru" in low:
+            return self._fetch_goldapple
+        if "wildberries.ru" in low or "//wb.ru" in low:
+            return self._fetch_wildberries
+        if "market.yandex.ru" in low:
+            return self._fetch_yandex
+        return self._fetch_ozon
 
     async def _fetch_once(self, url: str) -> FetchResult:
-        """Совместимость: диспетчер по магазину."""
-        if "goldapple.ru" in url.lower():
-            return await self._fetch_goldapple(url)
-        if "wildberries.ru" in url.lower() or "//wb.ru" in url.lower():
-            return await self._fetch_wildberries(url)
-        if "market.yandex.ru" in url.lower():
-            return await self._fetch_yandex(url)
-        return await self._fetch_ozon(url)
+        """Одна попытка без ретраев (диагностика)."""
+        await self.ensure_ready()
+        return await self._fetcher_for(url)(url)
 
     async def _fetch_yandex(self, url: str) -> FetchResult:
         """Яндекс Маркет: SmartCaptcha (куки капчи — в профиле бота, при
         повторе бот ответит blocked), цены в ds-valueLine."""
-        page = await self._new_page()
+        page = await self.new_page()
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=config.PAGE_TIMEOUT_MS)
 
@@ -600,13 +423,10 @@ class OzonParser:
             return FetchResult(url=url, price=plain, card_price=card,
                                title=await self._product_title(page))
         finally:
-            try:
-                await page.close()
-            except Exception:  # noqa: BLE001
-                pass
+            await self.close_page(page)
 
     async def _fetch_wildberries(self, url: str) -> FetchResult:
-        page = await self._new_page()
+        page = await self.new_page()
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=config.PAGE_TIMEOUT_MS)
 
@@ -642,10 +462,7 @@ class OzonParser:
             title = await self._wb_title(page)
             return FetchResult(url=url, price=plain, card_price=card, title=title)
         finally:
-            try:
-                await page.close()
-            except Exception:  # noqa: BLE001
-                pass
+            await self.close_page(page)
 
     async def _wb_title(self, page) -> str | None:
         """Название WB: h1 у них — рейтинг, берём <title>.
@@ -673,7 +490,7 @@ class OzonParser:
         return None
 
     async def _fetch_ozon(self, url: str) -> FetchResult:
-        page = await self._new_page()
+        page = await self.new_page()
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=config.PAGE_TIMEOUT_MS)
 
@@ -719,13 +536,10 @@ class OzonParser:
                 return FetchResult(url=url, blocked=True)
             return FetchResult(url=url, error="цена не найдена на странице")
         finally:
-            try:
-                await page.close()
-            except Exception:  # noqa: BLE001
-                pass
+            await self.close_page(page)
 
     async def _fetch_goldapple(self, url: str) -> FetchResult:
-        page = await self._new_page()
+        page = await self.new_page()
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=config.PAGE_TIMEOUT_MS)
 
@@ -745,10 +559,9 @@ class OzonParser:
                 await asyncio.sleep(2)
             else:
                 log.warning("ЗЯ челлендж не пройден за 75 с: %s — сбрасываю GA-профиль", url)
-                # профиль «спалён»: гасим Chrome и стираем профиль — следующая
-                # попытка будет от лица свежего посетителя и челлендж проходит
-                await self.close()
-                shutil.rmtree(self._profile_dir, ignore_errors=True)
+                # профиль «спалён»: следующая попытка начнётся с перезапуска Chrome
+                # и чистого профиля — от лица свежего посетителя челлендж проходит
+                self.request_profile_wipe()
                 return FetchResult(url=url, blocked=True)
 
             # 404-страница ЗЯ содержит виджеты рекомендаций с чужими ценами —
@@ -779,10 +592,7 @@ class OzonParser:
             title = await page.title()
             return FetchResult(url=url, error=f"цена не найдена (title={title[:60]!r})")
         finally:
-            try:
-                await page.close()
-            except Exception:  # noqa: BLE001
-                pass
+            await self.close_page(page)
 
     async def _extract_goldapple_prices(self, page) -> tuple[int | None, int | None]:
         """Цены ЗЯ из DOM (_ga-price): (обычная, скидочная/клубная=минимальная).
@@ -829,33 +639,27 @@ class OzonParser:
             return live[0], None
         return None, None
 
-    async def resolve(self, raw_url: str) -> tuple[str, int] | None:
+    async def resolve(self, raw_url: str) -> tuple[str, str, int] | None:
         """Развернуть короткую/редиректную ссылку (ozon.ru/t/<hash> и т.п.):
 
         открываем её в Chrome, ждём, пока URL станет карточкой товара,
         и нормализуем финальный адрес. None — не дождались.
         """
-        async with self._sem:
-            try:
-                await self.start()
-                page = await self._new_page()
-                try:
-                    await page.goto(raw_url, wait_until="domcontentloaded", timeout=config.PAGE_TIMEOUT_MS)
-                    deadline = time.monotonic() + config.CHALLENGE_WAIT_S
-                    while time.monotonic() < deadline:
-                        m = normalize_url(page.url)
-                        if m:
-                            return m
-                        await asyncio.sleep(1.0)
-                    return normalize_url(page.url)
-                finally:
-                    try:
-                        await page.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-            except Exception as exc:  # noqa: BLE001
-                log.warning("resolve(%s): %r", raw_url, exc)
-                return None
+        page = await self.new_page()
+        try:
+            await page.goto(raw_url, wait_until="domcontentloaded", timeout=config.PAGE_TIMEOUT_MS)
+            deadline = time.monotonic() + config.CHALLENGE_WAIT_S
+            while time.monotonic() < deadline:
+                found = normalize_url(page.url)
+                if found:
+                    return found
+                await asyncio.sleep(1.0)
+            return normalize_url(page.url)
+        except Exception as exc:  # noqa: BLE001 — не развернулась
+            log.warning("resolve(%s): %r", raw_url, exc)
+            return None
+        finally:
+            await self.close_page(page)
 
     async def fetch_title(self, url: str) -> str | None:
         """Отдельная попытка достать только название.
@@ -863,20 +667,15 @@ class OzonParser:
         Вызывается при добавлении товара, если основной прогон не дождался
         заголовка: свежая навигация по карточке почти всегда его отдаёт.
         """
-        async with self._sem:
-            try:
-                page = await self._new_page()
-                try:
-                    await page.goto(url, wait_until="domcontentloaded", timeout=config.PAGE_TIMEOUT_MS)
-                    return await self._product_title(page)
-                finally:
-                    try:
-                        await page.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-            except Exception as exc:  # noqa: BLE001
-                log.warning("fetch_title(%s): %r", url, exc)
-                return None
+        page = await self.new_page()
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=config.PAGE_TIMEOUT_MS)
+            return await self._product_title(page)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("fetch_title(%s): %r", url, exc)
+            return None
+        finally:
+            await self.close_page(page)
 
     async def _product_title(self, page) -> str | None:
         # заголовок может отрисоваться позже цен (ленивая загрузка) — ждём до 12 с
@@ -893,7 +692,7 @@ class OzonParser:
             await asyncio.sleep(1.0)
         try:
             title = (await page.title() or "").strip()
-            if title and not any(m in title.lower() for m in TITLE_BLOCK_MARKERS or NOT_FOUND_MARKERS):
+            if title and not any(m in title.lower() for m in TITLE_BLOCK_MARKERS + NOT_FOUND_MARKERS):
                 return title
         except Exception:  # noqa: BLE001
             pass

@@ -15,6 +15,8 @@ DATA_DIR = PROJECT_ROOT / "data"
 LOGS_DIR = PROJECT_ROOT / "logs"
 DB_PATH = DATA_DIR / "monitor.db"
 BROWSER_PROFILE_DIR = DATA_DIR / "browser-profile"
+# Отметка «бот жив» (обновляется раз в минуту); её проверяет scripts/health_tick.ps1
+HEARTBEAT_PATH = DATA_DIR / "heartbeat"
 
 DEFAULT_CHECK_TIMES = "00:00,01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00,11:00,12:00,13:00,14:00,15:00,16:00,17:00,18:00,19:00,20:00,21:00,22:00,23:00"
 DEFAULT_JITTER_MINUTES = 15
@@ -31,14 +33,6 @@ CDP_PORT = int(os.getenv("CDP_PORT", "9222"))
 GA_CDP_PORT = int(os.getenv("GA_CDP_PORT", "9333"))
 GA_PROFILE_DIR = DATA_DIR / "ga-profile"
 
-# Параллельные вкладки Chrome при прогоне. 4+ на слабом ноутбуке
-# роняет Chrome по памяти (TargetClosedError у всех сразу) — 2 безопасно.
-# Можешь поднять через .env, если машина тянет.
-PRODUCT_CONCURRENCY = int(os.getenv("PRODUCT_CONCURRENCY", "2"))
-# ЗЯ капризнее — ей меньше
-GA_PRODUCT_CONCURRENCY = int(os.getenv("GA_PRODUCT_CONCURRENCY", "2"))
-# Разброс старта задач, сек (чтобы запросы не начинались одновременно)
-PRODUCT_STAGGER = float(os.getenv("PRODUCT_STAGGER", "0.25"))
 # Закончившиеся товары перепроверяются раз в столько плановых прогонов
 OOS_RECHECK_EVERY = int(os.getenv("OOS_RECHECK_EVERY", "6"))
 # История старше этого количества дней сжимается до 2 точек в день
@@ -47,14 +41,27 @@ COMPRESS_AFTER_DAYS = int(os.getenv("COMPRESS_AFTER_DAYS", "14"))
 # внутри (evaluate/goto на зомби-странице), через это время товар
 # помечается ошибкой, Chrome перезапускается, прогон продолжается
 PER_PRODUCT_TIMEOUT_S = int(os.getenv("PER_PRODUCT_TIMEOUT_S", "180"))
+# Страховочный таймаут на весь прогон (сек) — на случай, если сломается сама логика прогона
+RUN_TIMEOUT_S = int(os.getenv("RUN_TIMEOUT_S", "3600"))
+# Супервизор перезапускает бота, если отметка «жив» старше этого числа секунд
+HEARTBEAT_STALE_S = int(os.getenv("HEARTBEAT_STALE_S", "600"))
+
+# --- Память: главное ограничение ноутбука -------------------------------------
+# Замер 2026-11-28: на ноутбуке свободно ~2,2 ГБ ОЗУ без бота, а прогон с двумя
+# вкладками на двух Chrome ел 3,2 ГБ (35 процессов) — памяти не хватало, Chrome
+# падал (исключение 0xe0000008) или замирал. Поэтому товары проверяются СТРОГО
+# ПО ОДНОМУ, группы Chrome — по очереди (в любой момент жив максимум один Chrome
+# с одной вкладкой): пик 0,9 ГБ, свободной остаётся ~2 ГБ.
+# Проверено и отвергнуто (памяти не экономят, только меняют поведение браузера):
+# блокировка картинок через CDP и флаг --disable-site-isolation-trials.
 
 # --- Парсер: задержки и ретраи ---
 PAGE_TIMEOUT_MS = 30_000          # навигация по карточке
 PRICE_TIMEOUT_MS = 15_000         # ожидание виджета цены на загруженной странице
 CHALLENGE_WAIT_S = 20             # сколько ждать самопрохождения JS-челленджа Ozon
 MAX_RETRIES = 3                   # попыток на товар за прогон
-DELAY_BETWEEN_PRODUCTS = (2.0, 5.0)  # пауза между товарами, сек (random)
-RETRY_DELAY = (2.5, 5.0)          # кулдаун между попытками (вне слота параллельности)
+DELAY_BETWEEN_PRODUCTS = (1.0, 2.5)  # пауза между товарами, сек (random)
+RETRY_DELAY = (2.5, 5.0)          # кулдаун между попытками
 FAIL_ALERT_THRESHOLD = 5          # подряд нечитаемых прогонов -> алерт админу
 
 

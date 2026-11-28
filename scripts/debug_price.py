@@ -42,8 +42,8 @@ _DUMP_JS = """
 async def main() -> None:
     p = OzonParser()
     try:
-        await p.start()
-        page = await p._new_page()
+        await p.ensure_ready()
+        page = await p.new_page()
         await page.goto(URL, wait_until="domcontentloaded", timeout=30_000)
 
         data = None

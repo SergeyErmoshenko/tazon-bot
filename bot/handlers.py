@@ -153,7 +153,7 @@ async def cmd_check(message: Message, bot: Bot) -> None:
     if not products:
         await message.answer("Твой список пуст — добавь сначала товары.")
         return
-    est = int(len(products) * 10 / config.PRODUCT_CONCURRENCY / 60) + 1
+    est = int(len(products) * 13 / 60) + 1  # по одному товару за раз, ~13 с на товар
     try:
         await message.answer(f"Проверяю {len(products)} товаров, это займёт ~{est} мин. При снижении напишу.")
     except TelegramNetworkError:
